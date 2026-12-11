@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""
+All-in-One Installer for Network Traffic Analyzer Project
+Run: python3 setup_project.py
+"""
+
+import os
+
+PROJECT_DIR = "network_traffic_analyzer"
+
+FILES = {
+    "requirements.txt": """scapy>=2.5.0
+""",
+    "README.md": """# Network Traffic Analyzer & Intrusion Anomaly Detector
+
+## Setup
+1. Install dependencies:
+   pip install -r requirements.txt
+   *(On Windows, install Npcap from https://npcap.com/ and run terminal as Administrator.)*
+
+2. Run the live analyzer (Terminal 1):
+   sudo python3 analyzer.py -i lo -w capture.pcap
+
+3. Run the safe localhost test generator (Terminal 2):
+   sudo python3 sample_traffic.py
+
+4. Press Ctrl+C in Terminal 1 to stop capture and generate `traffic_report.json` + `capture.pcap`.
+""",
+    "analyzer.py": '''#!/usr/bin/env python3
+"""
+Network Traffic Analyzer & Intrusion Anomaly Detector
+Course: Cyber Security | University Lab / FDP Demonstration
+"""
+
+import argparse
+import json
+import sys
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from scapy.all import sniff, IP, TCP, UDP, ICMP, DNS, DNSQR, Raw, wrpcap
+
+
+class NetworkTrafficAnalyzer:
+    def __init__(self, interface=None, packet_limit=0, pcap_out=None, report_out="traffic_report.json"):
+        self.interface = interface
+        self.packet_limit = packet_limit
+        self.pcap_out = pcap_out
+        self.report_out = report_out
+
+        # Telemetry & Statistics
+        self.start_time = datetime.now()
+        self.captured_packets = []
+        self.protocol_counts = Counter()
+        self.src_ip_counts = Counter()
+        self.dst_ip_counts = Counter()
+        self.dst_port_counts = Counter()
+        self.dns_queries = []
+        self.alerts = []
+
+        # Anomaly Tracking State
+        self.syn_tracker = defaultdict(list)         # src_ip -> [timestamps]
+        self.port_scan_tracker = defaultdict(set)    # src_ip -> {dst_ports}
+        self.alerted_keys = set()                    # Deduplicate repeated alerts
+
+        # Detection Thresholds
+        self.SYN_FLOOD_THRESHOLD = 30    # SYN packets within 5 seconds
+        self.PORT_SCAN_THRESHOLD = 12    # Unique destination ports probed by one IP
+
+    def log_alert(self, severity, alert_type, src_ip, dst_ip, details):
+        dedup_key = (alert_type, src_ip, dst_ip)
+        if dedup_key in self.alerted_keys:
+            return
+        self.alerted_keys.add(dedup_key)
+
+        alert = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "severity": severity,
+            "type": alert_type,
+            "source_ip": src_ip,
+            "destination_ip": dst_ip,
+            "details": details,
+        }
+        self.alerts.append(alert)
+        print(f"\\n[ALERT | {severity}] {alert_type}: {src_ip} -> {dst_ip} | {details}")
+
+    def inspect_payload(self, pkt, src_ip, dst_ip, dport):
+        """Inspect cleartext application payloads for sensitive keywords."""
+        if not pkt.haslayer(Raw):
+            return
+        try:
+            payload = pkt[Raw].load.decode("utf-8", errors="ignore")
+        except Exception:
+            return
+
+        lower_payload = payload.lower()
+        sensitive_terms = ["password=", "passwd=", "pwd=", "authorization: basic", "api_key="]
+        for term in sensitive_terms:
+            if term in lower_payload:
+                self.log_alert(
+                    "HIGH",
+                    "Cleartext Credential Exposure",
+                    src_ip,
+                    dst_ip,
+                    f"Sensitive keyword '{term}' detected in unencrypted traffic on port {dport}",
+                )
+                break
+
+    def detect_anomalies(self, pkt, src_ip, dst_ip):
+        now = time.time()
+
+        if pkt.haslayer(TCP):
+            tcp = pkt[TCP]
+            dport = tcp.dport
+            flags = tcp.flags
+
+            # 1. Port Scan Detection
+            self.port_scan_tracker[src_ip].add(dport)
+            if len(self.port_scan_tracker[src_ip]) >= self.PORT_SCAN_THRESHOLD:
+                self.log_alert(
+                    "MEDIUM",
+                    "Horizontal/Vertical Port Scan",
+                    src_ip,
+                    dst_ip,
+                    f"Probed {len(self.port_scan_tracker[src_ip])} distinct destination ports",
+                )
+
+            # 2. SYN Flood Detection
+            if flags == "S":
+                self.syn_tracker[src_ip] = [t for t in self.syn_tracker[src_ip] if now - t <= 5.0]
+                self.syn_tracker[src_ip].append(now)
+                if len(self.syn_tracker[src_ip]) >= self.SYN_FLOOD_THRESHOLD:
+                    self.log_alert(
+                        "CRITICAL",
+                        "Potential TCP SYN Flood",
+                        src_ip,
+                        dst_ip,
+                        f"{len(self.syn_tracker[src_ip])} SYN packets sent within 5 seconds",
+                    )
+
+            # 3. Cleartext Payload Inspection
+            self.inspect_payload(pkt, src_ip, dst_ip, dport)
+
+        # 4. Suspiciously Long DNS Query Detection
+        if pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
+            qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore").rstrip(".")
+            self.dns_queries.append({"src": src_ip, "query": qname})
+            if len(qname) > 65:
+                self.log_alert(
+                    "HIGH",
+                    "Suspicious Long DNS Query",
+                    src_ip,
+                    dst_ip,
+                    f"Query length {len(qname)} chars ({qname[:45]}...)",
+                )
+
+    def process_packet(self, pkt):
+        self.captured_packets.append(pkt)
+
+        if not pkt.haslayer(IP):
+            self.protocol_counts["NON-IP"] += 1
+            return
+
+        src_ip = pkt[IP].src
+        dst_ip = pkt[IP].dst
+        self.src_ip_counts[src_ip] += 1
+        self.dst_ip_counts[dst_ip] += 1
+
+        if pkt.haslayer(TCP):
+            proto = "TCP"
+            dport = pkt[TCP].dport
+            sport = pkt[TCP].sport
+            self.dst_port_counts[dport] += 1
+            info = f"{sport} -> {dport} [Flags: {pkt[TCP].flags}]"
+        elif pkt.haslayer(UDP):
+            proto = "DNS" if pkt.haslayer(DNS) else "UDP"
+            dport = pkt[UDP].dport
+            sport = pkt[UDP].sport
+            self.dst_port_counts[dport] += 1
+            info = f"{sport} -> {dport}"
+        elif pkt.haslayer(ICMP):
+            proto = "ICMP"
+            info = f"Type={pkt[ICMP].type} Code={pkt[ICMP].code}"
+        else:
+            proto = f"IP-Proto-{pkt[IP].proto}"
+            info = ""
+
+        self.protocol_counts[proto] += 1
+        self.detect_anomalies(pkt, src_ip, dst_ip)
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        print(f"[{ts}] {proto:<6} | {src_ip:<15} -> {dst_ip:<15} | Len={len(pkt):<5} | {info}")
+
+    def generate_report(self):
+        duration = (datetime.now() - self.start_time).total_seconds()
+        report = {
+            "session_summary": {
+                "start_time": self.start_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "duration_seconds": round(duration, 2),
+                "total_packets": len(self.captured_packets),
+                "total_alerts": len(self.alerts),
+            },
+            "protocol_distribution": dict(self.protocol_counts),
+            "top_source_ips": dict(self.src_ip_counts.most_common(5)),
+            "top_destination_ips": dict(self.dst_ip_counts.most_common(5)),
+            "top_destination_ports": dict(self.dst_port_counts.most_common(5)),
+            "security_alerts": self.alerts,
+        }
+
+        with open(self.report_out, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=4)
+
+        if self.pcap_out and self.captured_packets:
+            wrpcap(self.pcap_out, self.captured_packets)
+
+        print("\\n" + "=" * 65)
+        print("CAPTURE SUMMARY")
+        print("=" * 65)
+        print(f"Total Packets Captured : {len(self.captured_packets)}")
+        print(f"Protocol Breakdown     : {dict(self.protocol_counts)}")
+        print(f"Top Source IPs         : {dict(self.src_ip_counts.most_common(3))}")
+        print(f"Security Alerts Raised : {len(self.alerts)}")
+        print(f"JSON Report Saved To   : {self.report_out}")
+        if self.pcap_out:
+            print(f"PCAP File Saved To     : {self.pcap_out}")
+        print("=" * 65)
+
+    def start(self, bpf_filter=""):
+        print("=" * 65)
+        print("NETWORK TRAFFIC ANALYZER STARTED (Press Ctrl+C to stop)")
+        print(f"Interface : {self.interface or 'Default'} | Filter : '{bpf_filter or 'None'}'")
+        print("=" * 65)
+
+        try:
+            sniff(
+                iface=self.interface,
+                filter=bpf_filter,
+                prn=self.process_packet,
+                count=self.packet_limit,
+                store=False,
+            )
+        except PermissionError:
+            print("\\n[ERROR] Administrator/root privileges are required for live packet capture.")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.generate_report()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Python Network Traffic Analyzer")
+    parser.add_argument("-i", "--interface", help="Network interface (e.g., eth0, wlan0, lo)", default=None)
+    parser.add_argument("-f", "--filter", help="BPF filter (e.g., 'tcp or udp', 'port 80')", default="")
+    parser.add_argument("-c", "--count", type=int, help="Number of packets to capture (0 = unlimited)", default=0)
+    parser.add_argument("-w", "--pcap", help="Optional output .pcap file path", default=None)
+    parser.add_argument("-o", "--output", help="JSON summary report filename", default="traffic_report.json")
+    args = parser.parse_args()
+
+    analyzer = NetworkTrafficAnalyzer(
+        interface=args.interface,
+        packet_limit=args.count,
+        pcap_out=args.pcap,
+        report_out=args.output,
+    )
+    analyzer.start(bpf_filter=args.filter)
+''',
+    "sample_traffic.py": '''#!/usr/bin/env python3
+"""
+Safe Localhost Traffic Generator for Testing Network Traffic Analyzer
+"""
+
+import time
+from scapy.all import IP, TCP, UDP, DNS, DNSQR, Raw, send
+
+TARGET = "127.0.0.1"
+
+print("[1] Sending normal HTTP-like TCP packet...")
+send(IP(dst=TARGET)/TCP(dport=80, flags="PA")/Raw(load="GET /index.html HTTP/1.1\\r\\nHost: example.local\\r\\n\\r\\n"), verbose=0)
+time.sleep(0.5)
+
+print("[2] Simulating cleartext credential submission...")
+send(IP(dst=TARGET)/TCP(dport=80, flags="PA")/Raw(load="POST /login HTTP/1.1\\r\\n\\r\\nusername=admin&password=Secret123"), verbose=0)
+time.sleep(0.5)
+
+print("[3] Simulating port scan across 15 ports...")
+for port in range(1000, 1015):
+    send(IP(dst=TARGET)/TCP(dport=port, flags="S"), verbose=0)
+time.sleep(0.5)
+
+print("[4] Simulating suspiciously long DNS query...")
+long_domain = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6.exfil.example.com"
+send(IP(dst=TARGET)/UDP(dport=53)/DNS(rd=1, qd=DNSQR(qname=long_domain)), verbose=0)
+
+print("Done! Check analyzer output and traffic_report.json.")
+''',
+}
+
+
+def main():
+    os.makedirs(PROJECT_DIR, exist_ok=True)
+    for filename, content in FILES.items():
+        filepath = os.path.join(PROJECT_DIR, filename)
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"Created: {filepath}")
+
+    print("\nProject setup complete! Next steps:")
+    print(f"  cd {PROJECT_DIR}")
+    print("  pip install -r requirements.txt")
+    print("  sudo python3 analyzer.py -i lo -w capture.pcap")
+
+
+if __name__ == "__main__":
+    main()
